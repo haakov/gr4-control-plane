@@ -58,6 +58,7 @@ std::vector<std::filesystem::path> default_plugin_directories() {
 #endif
 }
 
+#ifndef __EMSCRIPTEN__
 bool is_shared_library(const std::filesystem::path& path) {
 #if defined(__APPLE__)
     constexpr auto extension = ".dylib";
@@ -77,6 +78,7 @@ struct CandidateLibraries {
     std::filesystem::path plugin_staging_directory;
     std::filesystem::path shared_staging_directory;
 };
+#endif // __EMSCRIPTEN__
 
 std::mutex& loader_pool_mutex() {
     static std::mutex mutex;
@@ -88,12 +90,14 @@ std::vector<std::unique_ptr<gr::PluginLoader>>& loader_pool() {
     return pool;
 }
 
+#ifndef __EMSCRIPTEN__
 gr::PluginLoader* retain_loader(std::unique_ptr<gr::PluginLoader> loader) {
     std::lock_guard lock(loader_pool_mutex());
     auto& pool = loader_pool();
     pool.push_back(std::move(loader));
     return pool.back().get();
 }
+#endif // __EMSCRIPTEN__
 
 std::shared_ptr<gr::BlockModel> instantiate_from_retained_loaders(std::string_view block_type, const gr::property_map& params) {
     std::lock_guard lock(loader_pool_mutex());
@@ -105,6 +109,7 @@ std::shared_ptr<gr::BlockModel> instantiate_from_retained_loaders(std::string_vi
     return {};
 }
 
+#ifndef __EMSCRIPTEN__
 std::vector<std::string> available_blocks_from_retained_loaders() {
     std::lock_guard lock(loader_pool_mutex());
     std::vector<std::string> blocks;
@@ -311,6 +316,7 @@ CandidateLibraries collect_candidate_libraries(const std::vector<std::filesystem
     }
     return candidates;
 }
+#endif // __EMSCRIPTEN__
 
 std::string to_title_case(std::string value) {
     bool capitalize = true;
@@ -550,6 +556,7 @@ std::string parameter_summary(const gr::property_map& meta, std::string_view nam
     return "";
 }
 
+#ifndef __EMSCRIPTEN__
 std::string_view cardinality_kind_to_string(domain::BlockPortCardinalityKind kind) {
     switch (kind) {
     case domain::BlockPortCardinalityKind::Fixed: return "fixed";
@@ -567,6 +574,7 @@ std::optional<domain::BlockPortCardinalityKind> cardinality_kind_from_string(std
     }
     return std::nullopt;
 }
+#endif // __EMSCRIPTEN__
 
 std::optional<int> port_count_lower_bound(std::string_view parameter_name) {
     if (parameter_name == "n_inputs" || parameter_name == "n_outputs" || parameter_name == "n_ports") {
@@ -890,6 +898,7 @@ domain::BlockDescriptor reflect_block(const std::string& id) {
     };
 }
 
+#ifndef __EMSCRIPTEN__
 nlohmann::json to_json(const domain::BlockParameterDefault& value) {
     return std::visit([](const auto& item) -> nlohmann::json { return item; }, value);
 }
@@ -1168,6 +1177,7 @@ domain::BlockDescriptor reflect_block_in_subprocess(const std::string& id) {
                                error.what());
     }
 }
+#endif // __EMSCRIPTEN__
 
 }  // namespace
 
@@ -1237,6 +1247,28 @@ Gr4BlockCatalogProvider::Gr4BlockCatalogProvider(std::vector<std::filesystem::pa
     : plugin_directories_(plugin_directories.empty() ? default_plugin_directories() : std::move(plugin_directories)) {}
 
 std::vector<domain::BlockDescriptor> Gr4BlockCatalogProvider::list() const {
+#ifdef __EMSCRIPTEN__
+    // Dynamic plugin loading and subprocess-based reflection are not available
+    // in WASM; query the registry directly and reflect each block in-process.
+    auto blocks = gr::globalBlockRegistry().keys();
+    if (blocks.empty()) {
+        throw CatalogLoadError("No GNU Radio 4 blocks registered — check --whole-archive link flags");
+    }
+
+    std::vector<domain::BlockDescriptor> descriptors;
+    descriptors.reserve(blocks.size());
+    for (const auto& id : blocks) {
+        try {
+            descriptors.push_back(reflect_block(id));
+        } catch (const CatalogLoadError& error) {
+            std::cerr << "Skipping GNU Radio 4 block from catalog: " << error.what() << '\n';
+        }
+    }
+    if (descriptors.empty()) {
+        throw CatalogLoadError("GNU Radio 4 catalog reflection produced no usable blocks");
+    }
+    return descriptors;
+#else
     if (plugin_directories_.empty()) {
         throw CatalogLoadError("GNU Radio 4 plugin directories are not configured");
     }
@@ -1246,16 +1278,12 @@ std::vector<domain::BlockDescriptor> Gr4BlockCatalogProvider::list() const {
     const auto candidate_libraries = collect_candidate_libraries(plugin_directories_);
     bootstrap_blocklib_symbols(candidate_libraries.staged_shared_libraries);
 
-    std::vector<std::string> plugin_loader_directories;
+    std::vector<std::filesystem::path> plugin_loader_directories;
     if (!candidate_libraries.staged_plugin_libraries.empty()) {
-        plugin_loader_directories.push_back(candidate_libraries.plugin_staging_directory.string());
+        plugin_loader_directories.push_back(candidate_libraries.plugin_staging_directory);
     }
     auto plugin_loader = std::make_unique<gr::PluginLoader>(gr::globalBlockRegistry(), gr::globalSchedulerRegistry(),
                                                             plugin_loader_directories);
-    if (!plugin_loader->failedPlugins().empty()) {
-        const auto& [path, error] = *plugin_loader->failedPlugins().begin();
-        throw CatalogLoadError("failed to load GNU Radio 4 plugin library (" + path + ": " + error + ")");
-    }
     retain_loader(std::move(plugin_loader));
 
     auto blocks = gr::globalBlockRegistry().keys();
@@ -1280,6 +1308,7 @@ std::vector<domain::BlockDescriptor> Gr4BlockCatalogProvider::list() const {
         throw CatalogLoadError("GNU Radio 4 catalog reflection produced no usable blocks");
     }
     return descriptors;
+#endif
 }
 
 }  // namespace gr4cp::catalog

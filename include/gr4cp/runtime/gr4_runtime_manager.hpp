@@ -1,14 +1,10 @@
 #pragma once
 
 #include "gr4cp/runtime/runtime_manager.hpp"
-#include "gr4cp/runtime/stream_binding_allocator.hpp"
 
-#include <condition_variable>
-#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,9 +20,6 @@ public:
     void start(const domain::Session& session) override;
     void stop(const domain::Session& session) override;
     void destroy(const domain::Session& session) override;
-    std::optional<domain::StreamRuntimePlan> active_stream_plan(const domain::Session& session) override;
-    HttpStreamResponse fetch_http_stream(const domain::Session& session, const std::string& stream_id) override;
-    WebSocketStreamRoute resolve_websocket_stream(const domain::Session& session, const std::string& stream_id) override;
     void set_block_settings(const domain::Session& session,
                             const std::string& block_unique_name,
                             const gr::property_map& patch,
@@ -35,30 +28,17 @@ public:
 
 private:
     struct Execution;
-    enum class LifecyclePhase {
-        Idle,
-        Starting,
-        Running,
-        Stopping,
-        Failed,
-    };
-    struct SessionRuntimeResources;
 
     static std::vector<std::filesystem::path> default_plugin_directories();
 
-    std::shared_ptr<SessionRuntimeResources> get_or_create_resources(const domain::Session& session);
-    std::shared_ptr<SessionRuntimeResources> find_resources(const std::string& session_id);
-    Execution& prepare_locked(const domain::Session& session, SessionRuntimeResources& resources);
-    void release_stream_bindings_locked(SessionRuntimeResources& resources);
-    void stop_locked(const domain::Session& session,
-                     SessionRuntimeResources& resources,
-                     std::unique_lock<std::mutex>& lock);
-    void join_worker_if_needed(SessionRuntimeResources& resources, std::unique_lock<std::mutex>& lock);
+    Execution& prepare_locked(const domain::Session& session);
+    Execution* find_execution_locked(const std::string& session_id);
+    void stop_locked(const domain::Session& session, Execution& execution);
+    void destroy_locked(const domain::Session& session);
 
     std::vector<std::filesystem::path> plugin_directories_;
-    StreamBindingAllocator stream_allocator_;
-    std::unordered_map<std::string, std::shared_ptr<SessionRuntimeResources>> resources_;
-    std::mutex resources_mutex_;
+    std::unordered_map<std::string, std::unique_ptr<Execution>> executions_;
+    std::mutex mutex_;
 };
 
 }  // namespace gr4cp::runtime
